@@ -20,7 +20,14 @@ f=$(mktemp) && curl -fsSL https://raw.githubusercontent.com/dim-pep/happ-vps/abc
 
 Если нет curl, под root выполните `apt update && apt install -y curl` и повторите команду. Если скрипт не смог определить публичный IPv4, введите его из кабинета хостера. В остальных случаях отвечать на вопросы скрипта не нужно.
 
-## 3. Откройте [Happ](https://www.happ.su/main)
+## 3. Скачайте Happ и подключитесь
+
+Прямые ссылки на последнюю версию с GitHub разработчика работают без перехода на [сайт Happ](https://www.happ.su/main).
+
+- [Скачать Happ для Android (.apk)](https://github.com/Happ-proxy/happ-android/releases/latest/download/Happ.apk)
+- [Скачать Happ для Windows x64 (.exe)](https://github.com/Happ-proxy/happ-desktop/releases/latest/download/setup-Happ.x64.exe)
+
+Установите и откройте Happ.
 
 - **Windows** — скопируйте строку `vless://` для Windows, нажмите «+» → «Из буфера обмена» и подключитесь.
 - **Android** — нажмите «+», отсканируйте QR-код с экрана компьютера и разрешите VPN. Если код не помещается, уменьшите шрифт терминала или используйте ссылку Android.
