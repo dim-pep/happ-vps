@@ -15,7 +15,7 @@ ssh root@IP_СЕРВЕРА
 [Скрипт](install.sh) устанавливает [3x-ui v3.13.0](https://github.com/MHSanaei/3x-ui/releases/tag/v3.13.0) и настраивает VLESS + XHTTP + REALITY. Он включает UFW, сохраняет текущий порт SSH и после проверки открывает 443/TCP. Остальные входящие порты будут закрыты. Не запускайте на сервере с другими сервисами.
 
 ```bash
-f=$(mktemp) && curl -fsSL https://raw.githubusercontent.com/dim-pep/happ-vps/643aac7c132119517d8502900272f5cf145e0127/install.sh -o "$f" && if [ "$(id -u)" = 0 ]; then bash "$f"; else sudo env SSH_CONNECTION="$SSH_CONNECTION" bash "$f"; fi
+f=$(mktemp) && curl -fsSL https://raw.githubusercontent.com/dim-pep/happ-vps/abca9877e41769b48c5d5e3c6381fe2849daad66/install.sh -o "$f" && if [ "$(id -u)" = 0 ]; then bash "$f"; else sudo env SSH_CONNECTION="$SSH_CONNECTION" bash "$f"; fi
 ```
 
 Если нет curl, под root выполните `apt update && apt install -y curl` и повторите команду. Если скрипт не смог определить публичный IPv4, введите его из кабинета хостера. В остальных случаях отвечать на вопросы скрипта не нужно.
@@ -31,6 +31,14 @@ f=$(mktemp) && curl -fsSL https://raw.githubusercontent.com/dim-pep/happ-vps/643
 ### Если закрыли терминал
 
 Снова подключитесь по SSH. Показать ссылки и QR-код можно командой `sudo bash /root/happ-vps/start.sh --show`. Для доступа к панели выполните `sudo cat /root/happ-vps/info.txt` и следуйте подсказке. Под root можно убрать sudo.
+
+### Если на шаге 4 появилась ошибка settings.vnext
+
+Под root выполните команду ниже. Она повторит локальную проверку с сохранёнными профилями и откроет 443/TCP в UFW при успехе.
+
+```bash
+f=$(mktemp) && curl -fsSL https://raw.githubusercontent.com/dim-pep/happ-vps/abca9877e41769b48c5d5e3c6381fe2849daad66/install.sh -o "$f" && bash "$f" --resume
+```
 
 ### Если установка остановилась
 
