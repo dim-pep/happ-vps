@@ -26,6 +26,69 @@ if [[ -f $D/ready ]]; then
   if [[ ${1:-} == --show ]]; then show; else echo "Уже установлено. Для просмотра: sudo bash /root/happ-vps/start.sh --show"; fi
   exit 0
 fi
+finish_install(){
+echo "4/4 Проверка Xray и передачи данных"
+for i in {1..30}; do
+  if ss -H -lntp 'sport = :443' | grep -i xray >/dev/null; then break; fi
+  sleep 1
+done
+ss -H -lntp 'sport = :443' | grep -i xray >/dev/null || fail "Xray не слушает 443. Проверьте sudo journalctl -u x-ui -n 40"
+# Local test with a temporary Xray client. No public SOCKS listener.
+python3 - <<'PROBE'
+from pathlib import Path
+from urllib.parse import urlsplit, parse_qsl
+import json, os, socket, subprocess, time, sys, tempfile
+link=urlsplit(Path('windows.txt').read_text().strip())
+q=dict(parse_qsl(link.query))
+with socket.socket() as sock:
+    sock.bind(('127.0.0.1',0))
+    port=sock.getsockname()[1]
+stream=dict(network=q['type'],security=q['security'],
+    xhttpSettings=dict(path=q['path'],mode=q['mode']),
+    realitySettings=dict(serverName=q['sni'],fingerprint=q['fp'],password=q['pbk'],shortId=q['sid'],spiderX='/'))
+server=dict(address='127.0.0.1',port=443,id=link.username,encryption='none')
+cfg=dict(inbounds=[dict(listen='127.0.0.1',port=port,protocol='socks',settings=dict(auth='noauth'))],
+    outbounds=[dict(protocol='vless',settings=server,streamSettings=stream)])
+exe=Path('/usr/local/x-ui/bin')/('xray-linux-arm64' if os.uname().machine=='aarch64' else 'xray-linux-amd64')
+with open('probe.log','w') as log, tempfile.NamedTemporaryFile(suffix='.json',dir='.') as tmp:
+    tmp.write(json.dumps(cfg).encode())
+    tmp.flush()
+    p=subprocess.Popen([str(exe),'run','-c',tmp.name],stdout=log,stderr=log)
+    try:
+        time.sleep(1)
+        for site in ('https://example.org/','https://www.cloudflare.com/cdn-cgi/trace'):
+            if p.poll() is not None: break
+            if subprocess.run(['curl','-q','--noproxy','','--proxy',f'socks5h://127.0.0.1:{port}',
+                '-fsS','--max-time','14','-o','/dev/null',site],stderr=log).returncode==0:
+                print('HTTPS через локальный клиент Xray работает.')
+                break
+        else:
+            sys.exit('Тест HTTPS не прошёл. Внешний 443 закрыт. См. /root/happ-vps/probe.log')
+        if p.poll() is not None: sys.exit('Ошибка запуска клиента. См. /root/happ-vps/probe.log')
+    finally:
+        if p.poll() is None: p.terminate()
+        try: p.wait(timeout=3)
+        except subprocess.TimeoutExpired: p.kill(); p.wait()
+PROBE
+ufw allow 443/tcp
+chmod 600 "$D"/*.txt "$D/install.log"
+touch "$D/ready"
+echo "Готово. Для повторного просмотра: sudo bash /root/happ-vps/start.sh --show"
+show
+}
+
+if [[ ${1:-} == --resume && $# == 1 ]]; then
+  [[ -d $D && ! -L $D && $(stat -c '%u:%a' "$D") == 0:700 ]] || fail "Нет защищённого каталога установки."
+  for file in windows.txt android.txt info.txt install.log probe.log start.sh; do
+    [[ -f $D/$file && ! -L $D/$file ]] || fail "Не найден $file. Продолжение отменено."
+  done
+  systemctl is-active --quiet x-ui || fail "Служба x-ui не запущена."
+  [[ $(ss -H -lnt 'sport = :20530' | awk '{print $4}') == 127.0.0.1:20530 ]] || fail "Проверьте адрес панели."
+  ufw status | grep '^Status: active' >/dev/null || fail "UFW не активен."
+  cd "$D"
+  finish_install
+  exit 0
+fi
 [[ $# == 0 ]] || fail "Неизвестный параметр."
 source /etc/os-release
 [[ $ID == ubuntu && $VERSION_ID =~ ^(22\.04|24\.04)$ && -d /run/systemd/system ]] || fail "Нужна Ubuntu Server 22.04 или 24.04."
@@ -166,51 +229,4 @@ rm -f "$D/token.txt"
 systemctl restart x-ui
 check_panel
 trap 'echo "Ошибка в строке $LINENO. Проверьте /root/happ-vps." >&2' ERR
-echo "4/4 Проверка Xray и передачи данных"
-for i in {1..30}; do
-  if ss -H -lntp 'sport = :443' | grep -i xray >/dev/null; then break; fi
-  sleep 1
-done
-ss -H -lntp 'sport = :443' | grep -i xray >/dev/null || fail "Xray не слушает 443. Проверьте sudo journalctl -u x-ui -n 40"
-# Local test with a temporary Xray client. No public SOCKS listener.
-python3 - <<'PROBE'
-from pathlib import Path
-from urllib.parse import urlsplit, parse_qsl
-import json, socket, subprocess, time, sys, tempfile
-link=urlsplit(Path('windows.txt').read_text().strip())
-q=dict(parse_qsl(link.query))
-with socket.socket() as sock:
-    sock.bind(('127.0.0.1',0))
-    port=sock.getsockname()[1]
-stream=dict(network=q['type'],security=q['security'],
-    xhttpSettings=dict(path=q['path'],mode=q['mode']),
-    realitySettings=dict(serverName=q['sni'],fingerprint=q['fp'],publicKey=q['pbk'],shortId=q['sid'],spiderX='/'))
-server=dict(address='127.0.0.1',port=443,users=[dict(id=link.username,encryption='none')])
-cfg=dict(inbounds=[dict(listen='127.0.0.1',port=port,protocol='socks',settings=dict(auth='noauth'))],
-    outbounds=[dict(protocol='vless',settings=dict(vnext=[server]),streamSettings=stream)])
-exe=next(Path('/usr/local/x-ui/bin').glob('xray-linux-*'))
-with open('probe.log','w') as log, tempfile.NamedTemporaryFile(suffix='.json',dir='.') as tmp:
-    tmp.write(json.dumps(cfg).encode())
-    tmp.flush()
-    p=subprocess.Popen([str(exe),'run','-c',tmp.name],stdout=log,stderr=log)
-    try:
-        time.sleep(1)
-        for site in ('https://example.org/','https://www.cloudflare.com/cdn-cgi/trace'):
-            if p.poll() is not None: break
-            if subprocess.run(['curl','-q','--noproxy','','--proxy',f'socks5h://127.0.0.1:{port}',
-                '-fsS','--max-time','14','-o','/dev/null',site],stderr=log).returncode==0:
-                print('HTTPS через локальный клиент Xray работает.')
-                break
-        else:
-            sys.exit('Тест HTTPS не прошёл. Внешний 443 закрыт. См. /root/happ-vps/probe.log')
-        if p.poll() is not None: sys.exit('Ошибка запуска клиента. См. /root/happ-vps/probe.log')
-    finally:
-        if p.poll() is None: p.terminate()
-        try: p.wait(timeout=3)
-        except subprocess.TimeoutExpired: p.kill(); p.wait()
-PROBE
-ufw allow 443/tcp
-chmod 600 "$D"/*.txt "$D/install.log"
-touch "$D/ready"
-echo "Готово. Для повторного просмотра: sudo bash /root/happ-vps/start.sh --show"
-show
+finish_install
