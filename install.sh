@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# happ-vps managed CLI v1
 # Fresh Ubuntu Server 22.04/24.04 only. Run from an interactive SSH terminal.
 set -Eeuo pipefail
 export LC_ALL=C PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
@@ -6,26 +7,207 @@ unset XUI_ALLOW_UNVERIFIED_UPDATE
 [[ $EUID == 0 ]] || { echo "Запустите от root."; exit 1; }
 exec 9>/run/happ-vps.lock
 flock -n 9 || { echo "Установка уже идёт."; exit 1; }
+SELF=$(readlink -f "$0")
 D=/root/happ-vps
 version=v3.13.0
 fail(){ echo "Стоп. $*" >&2; exit 1; }
 [[ -t 1 && -r /dev/tty ]] || fail "Нужен терминал SSH."
 show(){
-  echo "Данные панели: sudo cat /root/happ-vps/info.txt"
-  echo "Windows — скопируйте всю строку в Happ:"
-  cat "$D/windows.txt"
-  echo "Android — отсканируйте в Happ или скопируйте ссылку:"
-  cat "$D/android.txt"
-  tr -d '\n' < "$D/android.txt" | qrencode -t UTF8 -m 2 || echo "Используйте ссылку выше."
-  if [[ -f $D/routing.txt ]]; then
-    echo "Необязательно: для прямого доступа к .ru, .рф, .su и локальной сети импортируйте в Happ отдельно:"
-    cat "$D/routing.txt"
+  for i in 1 2; do
+    file=windows.txt
+    if [[ $i == 2 ]]; then file=android.txt; fi
+    link=$(cut -d '#' -f1 "$D/$file")
+    link="$link#%D0%9A%D0%BB%D0%B8%D0%B5%D0%BD%D1%82%20$i"
+    printf 'Клиент %s\n%s\n' "$i" "$link"
+    printf '%s' "$link" | qrencode -t UTF8 -m 4 || echo "Используйте ссылку выше."
+  done
+  echo "Команды: happ-vps help. Раздельная маршрутизация: happ-vps routing"
+}
+CLI=/usr/local/sbin/happ-vps
+# Management uses an existing panel. Never run provisioning from the installed CLI.
+usage(){
+  echo "happ-vps add     — создать клиента и показать ссылку с QR-кодом"
+  echo "happ-vps list    — список клиентов без ключей"
+  echo "happ-vps show 3  — повторно показать ссылку и QR-код клиента 3"
+  echo "happ-vps panel   — показать команду для входа в 3x-ui"
+  echo "happ-vps routing — показать профиль раздельной маршрутизации"
+}
+install_cli(){
+  local tmp
+  if [[ -e $CLI ]] && ! grep -Fxq '# happ-vps managed CLI v1' "$CLI"; then
+    fail "Путь $CLI уже занят другой программой."
   fi
+  tmp=$(mktemp "$CLI.XXXXXXXX")
+  install -m 755 "$SELF" "$tmp"
+  mv -fT "$tmp" "$CLI"
+}
+check_local(){
+  [[ $(ss -H -lnt 'sport = :20530' | awk '{print $4}') == 127.0.0.1:20530 ]] || fail "Панель должна слушать только 127.0.0.1:20530."
+}
+manage(){
+  check_local
+  python3 -I -X utf8 - "$@" <<'MANAGER'
+import json, re, secrets, sys, uuid, subprocess, ipaddress
+from pathlib import Path
+from urllib import request, parse, error
+
+action,*args=sys.argv[1:]
+def stop(reason):
+    sys.exit(reason)
+
+class NoRedirect(request.HTTPRedirectHandler):
+    def redirect_request(self,*args,**kwargs):
+        return None
+
+opener=request.build_opener(request.ProxyHandler({}),NoRedirect())
+info=Path('info.txt').read_text()
+match=re.search(r'http://127\.0\.0\.1:20530/[a-zA-Z0-9_-]+/',info)
+if not match: stop("Проверьте адрес панели в info.txt.")
+url=match.group()
+if action in ('panel','web'):
+    ssh=re.search(r'^ssh -N -p (\d+) -L (127\.0\.0\.1:20530:127\.0\.0\.1:20530) ([a-zA-Z0-9_][a-zA-Z0-9_.-]*@[0-9.]+)$',info,re.M)
+    if action=='panel' and ssh:
+        port,forward,user=ssh.groups()
+        print('В новом окне Git Bash на компьютере выполните:')
+        command='happ-vps web' if user.startswith('root@') else 'sudo happ-vps web'
+        print(f"ssh -t -o ExitOnForwardFailure=yes -p {port} -L {forward} {user} '{command}'")
+    else:
+        print(url)
+        print('Данные при установке. Если меняли пароль, используйте новый.')
+        for line in info.splitlines():
+            if line.startswith(('Логин ', 'Пароль ')): print(line)
+    sys.exit(0)
+
+def obj(value):
+    return json.loads(value) if isinstance(value,str) else value
+
+def api(path,body=None):
+    req=request.Request(url+'panel/api/'+path,data=json.dumps(body).encode() if body else None,
+        headers={'Authorization':'Bearer '+token,'Content-Type':'application/json'})
+    with opener.open(req,timeout=25) as response:
+        payload=json.load(response)
+    if payload.get('success') is not True: stop('3x-ui отклонил запрос. Проверьте список клиентов в панели.')
+    return payload.get('obj')
+
+def read_clients():
+    row=api('inbounds/get/'+str(inbound))
+    if row['protocol']!='vless' or row['port']!=443 or not row['enable']:
+        stop('Проверьте активное подключение VLESS на 443 в панели.')
+    settings=obj(row['settings'])
+    if settings.get('decryption','none')!='none': stop('Нестандартное шифрование. Используйте экспорт в панели.')
+    return settings['clients'],obj(row['streamSettings'])
+
+def params(stream):
+    if stream['network']!='xhttp' or stream['security']!='reality':
+        stop('Ожидается XHTTP + REALITY. Для других типов используйте панель.')
+    reality=stream['realitySettings']
+    x=stream['xhttpSettings']
+    import base64
+    from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
+    from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+    profile=reality.get('settings') or {}
+    pub=profile.get('publicKey')
+    if not pub:
+        key=X25519PrivateKey.from_private_bytes(base64.urlsafe_b64decode(reality['privateKey']+'=='))
+        pub=base64.urlsafe_b64encode(key.public_key().public_bytes(Encoding.Raw,PublicFormat.Raw)).decode().rstrip('=')
+    if not pub or not reality['serverNames'][0]: stop('Проверьте ключ и SNI в 3x-ui.')
+    return parse.urlencode(dict(type='xhttp',encryption='none',security='reality',pbk=pub,
+        fp=profile.get('fingerprint') or 'chrome',sni=reality['serverNames'][0],
+        sid=reality['shortIds'][0],spx=profile.get('spiderX') or '/',
+        path=x['path'],mode=x.get('mode') or 'auto',**({'host':x['host']} if x.get('host') else {})))
+
+def indexed(clients):
+    result={}
+    for c in clients:
+        name=c['email']
+        n={'windows':1,'android':2}.get(name)
+        m=re.fullmatch(r'client-([1-9][0-9]{0,8})',name)
+        if m: n=int(m[1])
+        if n is None: continue
+        if n in result: stop('Конфликт имён клиентов. Проверьте 3x-ui.')
+        result[n]=c
+    return result
+
+def render(n,c,query):
+    if not c.get('enable',True): stop('Клиент отключён в панели.')
+    if c.get('flow'): stop('Для изменённого Flow используйте экспорт из панели.')
+    label=f'Клиент {n}'
+    link=f"vless://{uuid.UUID(c['id'])}@{ip}:443?{query}#{parse.quote(label)}"
+    print(label+'\n'+link,flush=True)
+    try:
+        subprocess.run(['qrencode','-t','UTF8','-m','4'],input=link.encode(),check=True)
+    except (OSError,subprocess.CalledProcessError):
+        print('Не удалось показать QR-код. Скопируйте ссылку выше.')
+
+def run():
+    global ip,token,inbound
+    token=Path('api.key').read_text().strip() if Path('api.key').exists() else ''
+    if not token:
+        from shlex import split
+        for line in Path('/etc/x-ui/install-result.env').read_text().splitlines():
+            if line.startswith('XUI_API_TOKEN='):
+                token=split(line)[0].partition('=')[2]
+    if not token: stop('Нет токена API. См. README.')
+    ip=ipaddress.IPv4Address(parse.urlsplit(Path('windows.txt').read_text().strip()).hostname)
+    ids=[int(x['id']) for x in api('inbounds/list') if x['port']==443 and x['protocol']=='vless']
+    if len(ids)!=1: stop('Не найдено единственное подключение VLESS на порту 443.')
+    inbound=ids[0]
+    clients,stream=read_clients()
+    by_id=indexed(clients)
+    if action=='list':
+        for n,c in sorted(by_id.items()):
+            status='включён' if c.get('enable',True) else 'отключён'
+            print(f"Клиент {n} · {c['email']} · {status}")
+        if len(clients)!=len(by_id): print('Остальные записи доступны в панели 3x-ui.')
+        return
+    query=params(stream)
+    if action=='add':
+        counter=Path('last-number')
+        n=1+max([2,int(counter.read_text()) if counter.exists() else 0,*by_id])
+        if n>999999999: stop('Исчерпаны номера клиентов.')
+        c=dict(id=str(uuid.uuid4()),email=f'client-{n}',enable=True,flow='',subId=secrets.token_hex(8),
+               limitIp=0,totalGB=0,expiryTime=0,reset=0)
+        print(f'Добавляю клиента {n}. При обрыве сначала проверьте happ-vps list.',flush=True)
+        api('clients/add',dict(client=c,inboundIds=[inbound]))
+        clients,stream=read_clients()
+        by_id=indexed(clients)
+        if by_id.get(n,{}).get('id')!=c['id']: stop('Добавление не подтверждено. Проверьте happ-vps list.')
+        counter.write_text(str(n))
+        query=params(stream)
+    else:
+        n=int(args[0])
+    if n not in by_id: stop('Нет такого клиента. Выполните happ-vps list.')
+    render(n,by_id[n],query)
+
+try:
+    run()
+except error.HTTPError as ex:
+    stop(f'Ошибка API 3x-ui HTTP {ex.code}. Проверьте токен и адрес панели. См. README.')
+except (OSError,ValueError,TypeError,KeyError,IndexError,AttributeError):
+    stop('Проверьте доступ к API и настройки 3x-ui. Перед повторным добавлением выполните happ-vps list.')
+MANAGER
 }
 if [[ -f $D/ready ]]; then
-  if [[ ${1:-} == --show ]]; then show; else echo "Уже установлено. Для просмотра: sudo bash /root/happ-vps/start.sh --show"; fi
+  [[ ! -L $D && $(stat -c '%u:%a' "$D") == 0:700 ]] || fail "Проверьте права на $D."
+  cd "$D"
+  case "${1:-}" in
+    --upgrade) [[ $# == 1 ]] || fail "Лишние аргументы."; install_cli; echo "Команда happ-vps установлена. Профили сохранены."; usage ;;
+    --show) manage show 1; manage show 2 ;;
+    show) [[ $# == 2 && $2 =~ ^[1-9][0-9]{0,8}$ ]] || fail "Пример: happ-vps show 3"; manage "$@" ;;
+    add|list|panel|web)
+      [[ $# == 1 ]] || fail "Лишние аргументы."
+      manage "$1"
+      if [[ $1 == web ]]; then
+        flock -u 9
+        read -rp "Откройте ссылку выше в браузере. Для закрытия туннеля нажмите Enter." _ </dev/tty
+      fi ;;
+    routing) cat routing.txt ;;
+    ""|help|--help) echo "Уже установлено."; usage ;;
+    *) fail "Выполните happ-vps help." ;;
+  esac
   exit 0
 fi
+[[ $SELF != "$CLI" ]] || fail "Установка не завершена."
 finish_install(){
 echo "4/4 Проверка Xray и передачи данных"
 for i in {1..30}; do
@@ -72,8 +254,9 @@ with open('probe.log','w') as log, tempfile.NamedTemporaryFile(suffix='.json',di
 PROBE
 ufw allow 443/tcp
 chmod 600 "$D"/*.txt "$D/install.log"
+install_cli
 touch "$D/ready"
-echo "Готово. Для повторного просмотра: sudo bash /root/happ-vps/start.sh --show"
+echo "Готово. Для повторного просмотра: happ-vps show 1 или happ-vps show 2"
 show
 }
 
@@ -144,7 +327,7 @@ pass=$(openssl rand -hex 20)
 base=$(openssl rand -hex 12)
 url="http://127.0.0.1:20530/$base/"
 panel_info(){
-  printf 'Для панели запустите в Windows PowerShell и оставьте окно открытым:\nssh -N -p %s -L 127.0.0.1:20530:127.0.0.1:20530 %s@%s\nОткройте %s\nЛогин %s\nПароль %s\n' "$port" "$login" "$ip" "$url" "$user" "$pass" > "$D/info.txt"
+  printf 'Для панели запустите в Git Bash или PowerShell и оставьте окно открытым:\nssh -N -p %s -L 127.0.0.1:20530:127.0.0.1:20530 %s@%s\nОткройте %s\nЛогин %s\nПароль %s\n' "$port" "$login" "$ip" "$url" "$user" "$pass" > "$D/info.txt"
 }
 panel_info
 protect(){
@@ -175,7 +358,7 @@ check_panel(){
 }
 check_panel
 cd "$D"
-echo "3/4 Создание подключений Windows и Android"
+echo "3/4 Создание клиентов 1 и 2"
 python3 - "$ip" "$host" "$url" yes <<'PY'
 import base64, json, re, secrets, sys, uuid, urllib.request, urllib.parse
 from pathlib import Path
@@ -191,7 +374,7 @@ priv=enc(key.private_bytes(Encoding.Raw,PrivateFormat.Raw,NoEncryption()))
 sid=secrets.token_hex(8)
 path='/'+secrets.token_hex(12)
 clients=[dict(id=str(uuid.uuid4()),email=name,enable=True,flow='',subId=secrets.token_hex(8),
-              limitIp=0,totalGB=0,expiryTime=0,reset=0) for name in ('windows','android')]
+              limitIp=0,totalGB=0,expiryTime=0,reset=0) for name in ('client-1','client-2')]
 reality=dict(show=False,dest=host+':443',xver=0,serverNames=[host],privateKey=priv,
              shortIds=[sid],settings=dict(publicKey=pub,fingerprint='chrome',serverName=host,spiderX='/'))
 body=dict(enable=True,remark='Happ',listen='',port=443,protocol='vless',expiryTime=0,total=0,
@@ -216,15 +399,16 @@ if isinstance(settings,str): settings=json.loads(settings)
 if {c['id'] for c in clients}!={c['id'] for c in settings['clients']}: sys.exit('Проверьте клиентов в панели.')
 query=urllib.parse.urlencode(dict(type='xhttp',encryption='none',security='reality',
     pbk=pub,fp='chrome',sni=host,sid=sid,spx='/',path=path,mode='auto'))
-for c in clients:
-    name=c['email']
-    Path(name+'.txt').write_text(f"vless://{c['id']}@{ip}:443?{query}#{name}\n")
+for n,(c,name) in enumerate(zip(clients,('windows','android')),1):
+    Path(name+'.txt').write_text(f"vless://{c['id']}@{ip}:443?{query}#{urllib.parse.quote('Клиент '+str(n))}\n")
 if split=='yes':
     rules=dict(Name='VPS-LAN-RU',GlobalProxy='true',DomainStrategy='AsIs',FakeDNS='false',
         DirectSites=['domain:ru','domain:xn--p1ai','domain:su','domain:local','domain:localhost'],
         DirectIp=['10.0.0.0/8','172.16.0.0/12','192.168.0.0/16','127.0.0.0/8','169.254.0.0/16','::1/128','fc00::/7','fe80::/10'])
     Path('routing.txt').write_text('happ://routing/onadd/'+base64.b64encode(json.dumps(rules).encode()).decode()+'\n')
 PY
+sed -n 's/^apiToken: //p' "$D/token.txt" > "$D/api.key"
+chmod 600 "$D/api.key"
 rm -f "$D/token.txt"
 systemctl restart x-ui
 check_panel
